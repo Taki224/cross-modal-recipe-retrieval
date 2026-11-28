@@ -1,0 +1,39 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+wheels/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Datasets, indexes, and model weights (stored externally / HuggingFace)
+data/
+models/
+reports/
+sam_weights/
+recipe_index*
+*.pt
+*.pth
+*.ckpt
+*.npy
+
+# Logs and caches
+*.log
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Environment & OS files
+.env*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp

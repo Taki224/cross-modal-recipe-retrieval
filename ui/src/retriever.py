@@ -1,175 +1,180 @@
-"""Real CLIP+adapter retrieval behind /retrieve.
+"""CLIP/LongCLIP + residual adapter inference engine behind ``POST /retrieve``.
 
-Imported lazily by app.py: the heavy ML deps (torch, open_clip, numpy) load only
-when a checkpoint exists, so CI -- which installs neither -- falls back to
-placeholders. Mirrors the model + retrieve logic in notebooks/phase2/train.ipynb.
+Imported lazily by ``ui/src/app.py`` so lightweight environments (such as CI tests)
+can boot FastAPI without loading PyTorch or downloading model weights.
 
-Index source, in order of preference:
-  1. data/indexes/recipe_index.npy (+ *_ids.npy + *metadata*.json) -- full build
-  2. ui/src/recipes_seed.json -- small bundled corpus, embedded once and cached
-
-ponytail: single module, model + index built once via lru_cache.
+Index lookup order:
+  1. Pre-computed full corpus index (``recipe_index_fp16.npy`` or ``recipe_index.npy``)
+     found in ``RECIPE_INDEX_DIR``, ``data/indexes/``, or ``ui/src/``.
+  2. Bundled seed corpus (``ui/src/recipes_seed.json``), embedded once and cached.
 """
+
+from __future__ import annotations
 
 import io
 import json
+import os
+import sys
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-import open_clip
 import torch
 import torch.nn.functional as F
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parents[2]
-CHECKPOINT = Path(__file__).resolve().parent / "best_model.pt"
-INDEX_DIR = Path(__file__).resolve().parent
-SEED_RECIPES = Path(__file__).resolve().parent / "recipes_seed.json"
-SEED_CACHE = INDEX_DIR / "seed_index.npy"
+SRC_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SRC_DIR.parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from recipe_retrieval.models import (
+    load_adapter_checkpoint,
+    load_clip_backbone,
+    tokenize_texts,
+)
+from recipe_retrieval.paths import find_first_existing
+from recipe_retrieval.text import build_full_text, normalize_ingredient_list
 
 MODEL_NAME = "ViT-L-14"
-# Training used LongCLIP (248-token context). If those weights aren't available
-# we fall back to stock OpenAI CLIP, whose native context is 77 -- still ample
-# for the short recipe texts here, and the image query path ignores it entirely.
-MAX_INGREDIENTS = 20
+CONTEXT_LENGTH = 248
+SEED_RECIPES = SRC_DIR / "recipes_seed.json"
+SEED_CACHE = SRC_DIR / "seed_index.npy"
 
 
-class _Adapter(torch.nn.Module):
-    # Same shape as train.ipynb: Linear(dim,bottleneck) -> ReLU -> Linear + residual.
-    def __init__(self, dim, bottleneck):
-        super().__init__()
-        self.net = torch.nn.Sequential(
-            torch.nn.Linear(dim, bottleneck),
-            torch.nn.ReLU(),
-            torch.nn.Linear(bottleneck, dim),
+def _resolve_checkpoint_path() -> Path | None:
+    env_ckpt = os.environ.get("RECIPE_CHECKPOINT_PATH")
+    candidates: list[Path] = []
+    if env_ckpt:
+        candidates.append(Path(env_ckpt))
+    candidates.extend(
+        [
+            SRC_DIR / "best_model.pt",
+            REPO_ROOT / "models/checkpoints/best_model.pt",
+            REPO_ROOT / "models/checkpoints/dar_74k/best_model.pt",
+            REPO_ROOT / "models/checkpoints/phase2_74k/best_model.pt",
+            REPO_ROOT / "models/checkpoints/phase1/best_model.pt",
+        ]
+    )
+    return find_first_existing(candidates)
+
+
+def _resolve_index_dir() -> Path:
+    env_dir = os.environ.get("RECIPE_INDEX_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for candidate in (REPO_ROOT / "data/indexes", SRC_DIR):
+        if (candidate / "recipe_index_fp16.npy").exists() or (candidate / "recipe_index.npy").exists():
+            return candidate
+    return SRC_DIR
+
+
+@lru_cache(maxsize=1)
+def _load_model() -> tuple[str, Any, Any, torch.nn.Module, torch.nn.Module, int]:
+    checkpoint_path = _resolve_checkpoint_path()
+    if checkpoint_path is None:
+        raise FileNotFoundError(
+            "No trained adapter checkpoint found. Place best_model.pt in "
+            "models/checkpoints/ or set RECIPE_CHECKPOINT_PATH."
         )
 
-    def forward(self, x):
-        return x + self.net(x)
-
-
-def _build_text(title, ingredients, instructions):
-    if isinstance(ingredients, list):
-        ingredients = ", ".join(str(i) for i in ingredients[:MAX_INGREDIENTS])
-    return (
-        f"Title: {title}\n"
-        f"Ingredients: {ingredients}\n"
-        f"Instructions: {instructions or ''}"
-    ).strip()
-
-
-def _tokenize(texts, ctx):
-    try:
-        return open_clip.tokenize(texts, context_length=ctx)
-    except TypeError:
-        return open_clip.get_tokenizer(MODEL_NAME)(texts)
-
-
-@lru_cache(maxsize=1)
-def _load():
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    # Mirror train.ipynb: prefer LongCLIP weights, fall back to stock OpenAI.
-    pretrained = "longclip" if "longclip" in open_clip.list_pretrained_tags_by_model(MODEL_NAME) else "openai"
-    model, _, preprocess = open_clip.create_model_and_transforms(MODEL_NAME, pretrained=pretrained)
-    ctx = getattr(model, "context_length", 77)  # use the base model's real context
-    model = model.to(device).eval()
-    for p in model.parameters():
-        p.requires_grad = False
+    model, preprocess, _ = load_clip_backbone(
+        model_name=MODEL_NAME,
+        pretrained="longclip",
+        context_length=CONTEXT_LENGTH,
+        device=device,
+    )
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad = False
 
-    ckpt = torch.load(CHECKPOINT, map_location=device)
-    # Infer dims from the checkpoint so we never mismatch the saved adapter.
-    w = ckpt["image_adapter"]["net.0.weight"]
-    bottleneck, dim = w.shape
-    img_ad = _Adapter(dim, bottleneck).to(device).eval()
-    txt_ad = _Adapter(dim, bottleneck).to(device).eval()
-    img_ad.load_state_dict(ckpt["image_adapter"])
-    txt_ad.load_state_dict(ckpt["text_adapter"])
-    return device, model, preprocess, img_ad, txt_ad, ctx
+    ctx = int(getattr(model, "context_length", CONTEXT_LENGTH))
+    image_adapter, text_adapter, _ = load_adapter_checkpoint(checkpoint_path, device=device)
+    return device, model, preprocess, image_adapter, text_adapter, ctx
 
 
-def _full_index():
-    # Prefer the half-size fp16 index; fall back to the fp32 one. Kept in its
-    # stored dtype to halve RAM -- the query vector is cast to match at search time.
-    emb_path = INDEX_DIR / "recipe_index_fp16.npy"
-    if not emb_path.exists():
-        emb_path = INDEX_DIR / "recipe_index.npy"
-    if not emb_path.exists():
+def _load_full_index(index_dir: Path) -> tuple[np.ndarray, np.ndarray, dict[str, Any]] | None:
+    emb_path = find_first_existing(
+        [
+            index_dir / "recipe_index_fp16.npy",
+            index_dir / "recipe_index.npy",
+        ]
+    )
+    if emb_path is None:
         return None
-    emb = np.load(emb_path)
-    ids_path = INDEX_DIR / "recipe_index_ids.npy"
-    ids = np.load(ids_path) if ids_path.exists() else np.arange(emb.shape[0])
-    meta = {}
-    for p in sorted(INDEX_DIR.glob("*metadata*.json")):
-        meta = json.loads(p.read_text())
+
+    embeddings = np.load(emb_path)
+    ids_path = index_dir / "recipe_index_ids.npy"
+    recipe_ids = np.load(ids_path) if ids_path.exists() else np.arange(embeddings.shape[0])
+
+    metadata: dict[str, Any] = {}
+    for meta_path in sorted(index_dir.glob("*metadata*.json")):
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
         break
-    return emb, ids, meta
+
+    return embeddings, recipe_ids, metadata
 
 
 @lru_cache(maxsize=1)
-def _index():
-    full = _full_index()
+def _load_index() -> tuple[np.ndarray, np.ndarray | None, Any]:
+    full = _load_full_index(_resolve_index_dir())
     if full is not None:
         return full
 
-    recipes = json.loads(SEED_RECIPES.read_text())
+    recipes = json.loads(SEED_RECIPES.read_text(encoding="utf-8"))
     if SEED_CACHE.exists() and SEED_CACHE.stat().st_mtime >= SEED_RECIPES.stat().st_mtime:
         return np.load(SEED_CACHE), None, recipes
 
-    device, model, preprocess, _, txt_ad, ctx = _load()
-    texts = [_build_text(r["title"], r["ingredients"], r.get("instructions", "")) for r in recipes]
+    device, model, _, _, text_adapter, ctx = _load_model()
+    texts = [
+        build_full_text(
+            r["title"],
+            r["ingredients"],
+            r.get("instructions", ""),
+            max_tokens=ctx,
+        )
+        for r in recipes
+    ]
     with torch.no_grad():
-        feats = model.encode_text(_tokenize(texts, ctx).to(device)).float()
-        emb = F.normalize(txt_ad(feats), dim=-1).cpu().numpy().astype("float32")
-    INDEX_DIR.mkdir(parents=True, exist_ok=True)
-    np.save(SEED_CACHE, emb)
-    return emb, None, recipes
+        tokens = tokenize_texts(texts, model_name=MODEL_NAME, context_length=ctx).to(device)
+        feats = model.encode_text(tokens).float()
+        embeddings = F.normalize(text_adapter(feats), dim=-1).cpu().numpy().astype("float32")
+
+    SEED_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    np.save(SEED_CACHE, embeddings)
+    return embeddings, None, recipes
 
 
-def _norm_ingredients(ing):
-    if isinstance(ing, list):
-        return [str(i) for i in ing]
-    if isinstance(ing, str):
-        return [s.strip() for s in ing.split(",") if s.strip()]
-    return [str(ing)] if ing else []
+def retrieve(image_bytes: bytes, k: int = 3) -> list[dict[str, Any]]:
+    """Return the top-k matching recipes for raw image bytes."""
+    device, model, preprocess, image_adapter, _, _ = _load_model()
+    embeddings, recipe_ids, metadata = _load_index()
 
-
-def retrieve(image_bytes, k=3):
-    """Top-k recipes for an image. Raises if checkpoint/deps missing (caller falls back)."""
-    if not CHECKPOINT.exists():
-        raise FileNotFoundError(f"no checkpoint at {CHECKPOINT}")
-    device, model, preprocess, img_ad, _, _ = _load()
-    emb, ids, meta = _index()
-
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     with torch.no_grad():
-        feats = model.encode_image(preprocess(img).unsqueeze(0).to(device)).float()
-        q = F.normalize(img_ad(feats), dim=-1).cpu().numpy()
+        feats = model.encode_image(preprocess(image).unsqueeze(0).to(device)).float()
+        query = F.normalize(image_adapter(feats), dim=-1).cpu().numpy()
 
-    # Match the index dtype (fp16 or fp32) so we don't upcast the whole index in RAM.
-    scores = (emb @ q.astype(emb.dtype).T).squeeze(-1).astype("float32")
-    top = np.argsort(scores)[::-1][:k]
-    out = []
-    for idx in top:
-        if ids is None:
-            r = meta[int(idx)]
+    # Cast only the query vector to match fp16/fp32 index storage without upcasting RAM.
+    scores = (embeddings @ query.astype(embeddings.dtype).T).squeeze(-1).astype("float32")
+    top_indices = np.argsort(scores)[::-1][:k]
+
+    results: list[dict[str, Any]] = []
+    for idx in top_indices:
+        if recipe_ids is None:
+            record = metadata[int(idx)]
         else:
-            recipe_id = ids[int(idx)]
-            r = meta.get(str(int(recipe_id)), {})
-        out.append({
-            "recipe_name": r.get("title") or r.get("name") or "unknown",
-            "ingredients": _norm_ingredients(r.get("ingredients", [])),
-            "instructions": r.get("instructions") or r.get("directions") or "",
-            "score": float(scores[int(idx)]),
-        })
-    return out
+            recipe_id = int(recipe_ids[int(idx)])
+            record = metadata.get(str(recipe_id), {})
 
-
-if __name__ == "__main__":
-    # Self-check: runs only when deps + checkpoint + a test image are present.
-    test_img = ROOT / "data/images/test/peperoni-pizza-blogbeitrag.jpg"
-    res = retrieve(test_img.read_bytes(), k=3)
-    assert len(res) == 3, res
-    assert all(0.0 <= r["score"] <= 1.0 for r in res), res
-    assert res == sorted(res, key=lambda r: r["score"], reverse=True), "not ranked"
-    print("OK:", [(r["recipe_name"], round(r["score"], 3)) for r in res])
+        results.append(
+            {
+                "recipe_name": record.get("title") or record.get("name") or "Unknown Recipe",
+                "ingredients": normalize_ingredient_list(record.get("ingredients", [])),
+                "instructions": record.get("instructions") or record.get("directions") or "",
+                "score": float(scores[int(idx)]),
+            }
+        )
+    return results

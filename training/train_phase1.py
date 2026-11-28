@@ -1,427 +1,251 @@
+"""Phase 1 Baseline training: 5k paired dishes with 256-dim residual MLP adapters.
+
+Trains lightweight image and text residual adapters on top of a frozen CLIP/LongCLIP
+ViT-L/14 backbone using symmetric InfoNCE contrastive loss, then optionally builds
+the pre-computed recipe embedding index.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
-from PIL import Image
-import open_clip
-from tqdm import tqdm
-import numpy as np
-import os
+import logging
+import sys
 from pathlib import Path
 
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-PROJECT_ROOT = Path.cwd() if (Path.cwd() / 'pyproject.toml').exists() else Path.cwd().parent
-CHECKPOINT_PATH = PROJECT_ROOT / 'models/checkpoints/phase1/best_model.pt'
-INDEX_PATH = PROJECT_ROOT / 'data/indexes/recipe_index_phase1.npy'
-INDEX_META_PATH = PROJECT_ROOT / 'data/indexes/recipe_index_metadata.csv'
-TEST_IMAGES_DIR = PROJECT_ROOT / 'data/images/test'
-FIGURES_DIR = PROJECT_ROOT / 'reports/figures'
+import numpy as np
+import torch
+import torch.nn as nn
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
 
-print(f'Using device: {device}')
-if device == 'cuda':
-    print(f'GPU: {torch.cuda.get_device_name(0)}')
-    print(f'VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB')
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-
-# ## Step 3 — Load CLIP Model
-
-
-
-from longclip_loader import load_longclip, tokenize as tokenizer
-model, preprocess, _ = load_longclip('ViT-L-14', context_length=248)
-model = model.to(device)
-
-# Freeze all base CLIP weights
-for param in model.parameters():
-    param.requires_grad = False
-
-print('CLIP-ViT-L/14 loaded and frozen')
-
-
-# ## Step 4 — Define Adapter Layers
-# Small MLP adapters added on top of CLIP's frozen image and text encoders.
-# Only these layers are trained — keeps training fast and stable.
-
-
-
-class Adapter(nn.Module):
-    def __init__(self, dim=768, bottleneck=256):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(dim, bottleneck),
-            nn.ReLU(),
-            nn.Linear(bottleneck, dim)
-        )
-        # Init as near-identity so training starts stable
-        nn.init.zeros_(self.net[2].weight)
-        nn.init.zeros_(self.net[2].bias)
-
-    def forward(self, x):
-        return x + self.net(x)  # residual connection
-
-image_adapter = Adapter(dim=768).to(device)
-text_adapter  = Adapter(dim=768).to(device)
-
-# Learnable temperature
-log_temperature = nn.Parameter(torch.tensor(0.07).log())
-
-trainable_params = (
-    list(image_adapter.parameters()) +
-    list(text_adapter.parameters()) +
-    [log_temperature]
+from recipe_retrieval.indexing import build_recipe_index, save_loss_curve
+from recipe_retrieval.losses import infonce_loss
+from recipe_retrieval.models import (
+    ResidualAdapter,
+    export_app_checkpoint,
+    freeze_module,
+    load_clip_backbone,
+    tokenize_texts,
 )
+from recipe_retrieval.paths import get_project_root, resolve_image_path
+from recipe_retrieval.text import build_short_text
 
-total = sum(p.numel() for p in trainable_params)
-print(f'Trainable parameters: {total:,}')
-
-
-# ## Step 5 — Dataset Class
-
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+logger = logging.getLogger(__name__)
 
 
-class FoodRecipeDataset(Dataset):
-    def __init__(self, json_path, preprocess, tokenizer, max_ingredients=10):
-        with open(json_path) as f:
-            self.data = json.load(f)
+class Phase1RecipeDataset(Dataset):
+    """Dataset yielding preprocessed dish images and compact title+ingredient tokens."""
+
+    def __init__(
+        self,
+        json_path: Path,
+        preprocess,
+        project_root: Path,
+        context_length: int = 248,
+        max_ingredients: int = 10,
+    ) -> None:
+        with open(json_path, "r", encoding="utf-8") as handle:
+            self.data = json.load(handle)
         self.preprocess = preprocess
-        self.tokenizer = tokenizer
+        self.project_root = project_root
+        self.context_length = context_length
         self.max_ingredients = max_ingredients
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.data)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         item = self.data[idx]
-
-        # Load and preprocess image (resolving relative paths robustly)
-        img_path_str = item['image_path'].replace('../../', '')
-        img_path = PROJECT_ROOT / img_path_str
-        if not img_path.exists():
-            img_path = Path(item['image_path'])
-
-        img = Image.open(img_path).convert('RGB')
+        img_path = resolve_image_path(item["image_path"], self.project_root)
+        img = Image.open(img_path).convert("RGB")
         img_tensor = self.preprocess(img)
 
-        # Build text: "<recipe name>: ingredient1, ingredient2, ..."
-        ingredients = item['ingredients'][:self.max_ingredients]
-        title = item.get('recipe_title') or item.get('recipe_name') or ''
-        text = f"{title}: {', '.join(ingredients)}"
-
-        # Tokenize (CLIP truncates at 77 tokens automatically)
-        text_tensor = self.tokenizer([text])[0]
-
+        title = item.get("recipe_title") or item.get("recipe_name") or ""
+        text = build_short_text(title, item.get("ingredients", []), max_ingredients=self.max_ingredients)
+        text_tensor = tokenize_texts([text], context_length=self.context_length)[0]
         return img_tensor, text_tensor
 
 
-dataset = FoodRecipeDataset(
-    str(PROJECT_ROOT / 'data/datasets/paired_dataset_train.json'),
-    preprocess, tokenizer
-)
-print(f'Dataset size: {len(dataset)} pairs')
-
-# Sample check
-img_t, txt_t = dataset[0]
-print(f'Image tensor shape: {img_t.shape}')
-print(f'Text tensor shape:  {txt_t.shape}')
-
-
-# ## Step 6 — DataLoader
-
-
-
-BATCH_SIZE = 2048
-NUM_EPOCHS = 30
-LR = 1e-4
-
-loader = DataLoader(
-    dataset,
-    batch_size=BATCH_SIZE,
-    shuffle=True,
-    num_workers=4,
-    pin_memory=True
-)
-
-optimizer = torch.optim.AdamW(trainable_params, lr=LR, weight_decay=0.01)
-scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS)
-
-print(f'Batches per epoch: {len(loader)}')
-print(f'Total steps: {len(loader) * NUM_EPOCHS}')
-
-
-# ## Step 7 — InfoNCE Loss Function
-
-
-
-def infonce_loss(image_embeds, text_embeds, log_temp):
-    # Normalize embeddings
-    image_embeds = F.normalize(image_embeds, dim=-1)
-    text_embeds  = F.normalize(text_embeds,  dim=-1)
-
-    # Similarity matrix: [batch x batch]
-    temperature = log_temp.exp().clamp(min=0.01, max=100)
-    logits = (image_embeds @ text_embeds.T) / temperature
-
-    # Diagonal = correct pairs
-    labels = torch.arange(len(logits), device=logits.device)
-
-    # Symmetric loss: image→text and text→image
-    loss_i2t = F.cross_entropy(logits,   labels)
-    loss_t2i = F.cross_entropy(logits.T, labels)
-
-    return (loss_i2t + loss_t2i) / 2
-
-
-# ## Step 8 — Training Loop
-
-
-
-CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-best_loss = float('inf')
-loss_history = []
-
-model.eval()  # CLIP stays in eval (frozen)
-image_adapter.train()
-text_adapter.train()
-
-patience = 5
-min_delta = 0.05
-no_improve_count = 0
-
-# Resume from checkpoint
-start_epoch = 0
-if CHECKPOINT_PATH.exists():
-    try:
-        checkpoint = torch.load(CHECKPOINT_PATH, map_location=device)
-        image_adapter.load_state_dict(checkpoint['image_adapter'])
-        text_adapter.load_state_dict(checkpoint['text_adapter'])
-        log_temperature.data = checkpoint['log_temperature']
-        start_epoch = checkpoint['epoch'] + 1
-        print(f'Resuming from epoch {start_epoch}')
-    except Exception as e:
-        print(f'Failed to load checkpoint: {e}. Starting from scratch.')
-else:
-    print('No checkpoint found. Starting from scratch.')
-
-for epoch in range(start_epoch, NUM_EPOCHS):
-    epoch_losses = []
-
-    for images, texts in tqdm(loader, desc=f'Epoch {epoch+1}/{NUM_EPOCHS}'):
-        images = images.to(device)
-        texts  = texts.to(device)
-
-        with torch.no_grad():
-            image_feats = model.encode_image(images).float()
-            text_feats  = model.encode_text(texts).float()
-
-        # Pass through adapters
-        image_embeds = image_adapter(image_feats)
-        text_embeds  = text_adapter(text_feats)
-
-        loss = infonce_loss(image_embeds, text_embeds, log_temperature)
-
-        optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-        optimizer.step()
-
-        epoch_losses.append(loss.item())
-
-    scheduler.step()
-    avg_loss = np.mean(epoch_losses)
-    loss_history.append(avg_loss)
-    print(f'Epoch {epoch+1} — avg loss: {avg_loss:.4f} | temp: {log_temperature.exp().item():.4f}')
-
-    # Save best checkpoint
-    if avg_loss < best_loss - min_delta:
-        best_loss = avg_loss
-        no_improve_count = 0
-        torch.save({
-            'image_adapter': image_adapter.state_dict(),
-            'text_adapter':  text_adapter.state_dict(),
-            'log_temperature': log_temperature.data,
-            'epoch': epoch
-        }, CHECKPOINT_PATH)
-        print(f'  ✓ Saved best checkpoint')
-    else:
-        no_improve_count += 1
-        print(f'  No improvement ({no_improve_count}/{patience})')
-        if no_improve_count >= patience:
-            print(f'Early stopping at epoch {epoch+1}')
-            break
-
-if start_epoch >= NUM_EPOCHS:
-    print(f'\nTraining already completed (resumed at epoch {start_epoch}).')
-else:
-    print(f'\nTraining complete. Best loss: {best_loss:.4f}')
-
-
-# ## Step 9 — Plot Training Loss
-
-
-
-import matplotlib.pyplot as plt
-
-if len(loss_history) > 0:
-    plt.figure(figsize=(8, 4))
-    plt.plot(range(1, len(loss_history)+1), loss_history, marker='o')
-    plt.xlabel('Epoch')
-    plt.ylabel('InfoNCE Loss')
-    plt.title('Training Loss')
-    plt.grid(True)
-    plt.tight_layout()
-    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    plt.savefig(FIGURES_DIR / 'training_loss2.png', dpi=100)
-    plt.show()
-else:
-    print("Skipping plot generation because no new epochs were trained.")
-
-
-# ## Step 10 — Pre-compute Recipe Index
-# Embeds all recipes from Food.com and saves to disk.
-# This only needs to run once — the index is reused at inference time.
-
-
-
-import pandas as pd
-import ast
-
-# Load best checkpoint
-checkpoint = torch.load(CHECKPOINT_PATH, map_location=device)
-image_adapter.load_state_dict(checkpoint['image_adapter'])
-text_adapter.load_state_dict(checkpoint['text_adapter'])
-log_temperature.data = checkpoint['log_temperature']
-image_adapter.eval()
-text_adapter.eval()
-
-# Load Food.com recipes
-recipes_df = pd.read_csv(PROJECT_ROOT / 'data/datasets/recipe_dataset_2m.csv')
-if 'ingredients' in recipes_df.columns and isinstance(recipes_df['ingredients'].iloc[0], str):
-    try:
-        recipes_df['ingredients'] = recipes_df['ingredients'].apply(ast.literal_eval)
-    except Exception:
-        pass
-
-# Rename for compatibility with downstream code
-if 'title' in recipes_df.columns:
-    recipes_df = recipes_df.rename(columns={'title': 'name'})
-    
-# The new dataset lacks an explicit ID column, so we generate it from the index
-recipes_df = recipes_df.reset_index(names=['id'])
-    
-recipes_df = recipes_df[['name', 'ingredients', 'id']].dropna()
-
-print(f'Indexing {len(recipes_df)} recipes...')
-
-if not INDEX_PATH.exists():
-    all_embeddings = []
-    EMBED_BATCH = 2048
-
-    with torch.no_grad():
-        for i in tqdm(range(0, len(recipes_df), EMBED_BATCH)):
-            batch = recipes_df.iloc[i:i+EMBED_BATCH]
-            texts = [
-                f"{row['name']}: {', '.join(row['ingredients'][:10])}"
-                for _, row in batch.iterrows()
-            ]
-            tokens = tokenizer(texts).to(device)
-            feats  = model.encode_text(tokens).float()
-            embeds = text_adapter(feats)
-            embeds = F.normalize(embeds, dim=-1)
-            all_embeddings.append(embeds.cpu().numpy())
-
-    recipe_index = np.vstack(all_embeddings)
-    INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-    np.save(INDEX_PATH, recipe_index)
-    recipes_df.to_csv(INDEX_META_PATH, index=False)
-
-    print(f'Index saved: {recipe_index.shape}')
-else:
-    print(f'Index already exists at {INDEX_PATH}, skipping generation.')
-    recipe_index = np.load(INDEX_PATH)
-
-# ## Step 11 — Quick Retrieval Test
-# Sanity check: query with a Food101 image and see if the top-3 results make sense.
-
-
-
-# Step 11 — Retrieval Test on New Images
-import os
-from PIL import Image
-import matplotlib.pyplot as plt
-import matplotlib.image as mpimg
-
-NEW_IMAGES_FOLDER = TEST_IMAGES_DIR  # drop your new images here
-NEW_IMAGES_FOLDER.mkdir(parents=True, exist_ok=True)
-
-def retrieve(image_path, k=3):
-    img = Image.open(image_path).convert('RGB')
-    img_tensor = preprocess(img).unsqueeze(0).to(device)
-
-    with torch.no_grad():
-        feats  = model.encode_image(img_tensor).float()
-        embeds = image_adapter(feats)
-        embeds = F.normalize(embeds, dim=-1).cpu().numpy()
-
-    scores = (recipe_index @ embeds.T).squeeze()
-    top_k  = np.argsort(scores)[::-1][:k]
-
-    results = []
-    for idx in top_k:
-        row = recipes_df.iloc[idx]
-        results.append({
-            'recipe':      row['name'],
-            'ingredients': row['ingredients'][:8],
-            'score':       float(scores[idx])
-        })
-    return results
-
-
-# Find all images in the folder
-image_files = [
-    f for f in os.listdir(str(NEW_IMAGES_FOLDER))
-    if f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))
-]
-
-if len(image_files) == 0:
-    print(f'No images found in {NEW_IMAGES_FOLDER}. Add some JPG/PNG images and re-run.')
-else:
-    for image_file in image_files:
-        image_path = os.path.join(str(NEW_IMAGES_FOLDER), image_file)
-        results = retrieve(image_path, k=3)
-
-        # Plot image + results side by side
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-
-        # Left: query image
-        axes[0].imshow(mpimg.imread(image_path))
-        axes[0].set_title(f'Query: {image_file}', fontsize=10)
-        axes[0].axis('off')
-
-        # Right: top-3 results as text
-        result_text = ''
-        for i, r in enumerate(results):
-            ingredients_str = ', '.join(r['ingredients'][:5])
-            result_text += f"#{i+1} {r['recipe'].title()} (score: {r['score']:.3f})\n"
-            result_text += f"     {ingredients_str}\n\n"
-
-        axes[1].text(0.05, 0.95, result_text, transform=axes[1].transAxes,
-                     fontsize=9, verticalalignment='top', fontfamily='monospace',
-                     wrap=True)
-        axes[1].axis('off')
-
-        plt.tight_layout()
-        FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-        plt.savefig(FIGURES_DIR / f'results_{os.path.splitext(image_file)[0]}.png', dpi=100)
-        plt.show()
-        print('-' * 60)
-
-
-# ## Done!
-# Output files:
-# ```
-# models/checkpoints/best_model.pt       ← trained adapter weights
-# data/indexes/recipe_index.npy          ← pre-computed recipe embeddings (50k)
-# data/indexes/recipe_index_metadata.csv ← recipe names and ingredients
-# reports/figures/training_loss2.png     ← loss curve
-# ```
+def train_phase1(args: argparse.Namespace) -> Path:
+    """Run Phase 1 baseline adapter training and optional recipe indexing."""
+    root = get_project_root()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logger.info("Using device: %s", device)
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    model, preprocess, source = load_clip_backbone(
+        model_name=args.model_name,
+        pretrained=args.pretrained,
+        context_length=args.context_length,
+        device=device,
+    )
+    freeze_module(model)
+    model.eval()
+    logger.info("Loaded frozen %s (%s, ctx=%d)", args.model_name, source, args.context_length)
+
+    embed_dim = model.text_projection.shape[1] if getattr(model, "text_projection", None) is not None else 768
+    image_adapter = ResidualAdapter(dim=embed_dim, bottleneck=args.bottleneck).to(device)
+    text_adapter = ResidualAdapter(dim=embed_dim, bottleneck=args.bottleneck).to(device)
+    log_temperature = nn.Parameter(torch.tensor(0.07, device=device).log())
+
+    trainable_params = [
+        *image_adapter.parameters(),
+        *text_adapter.parameters(),
+        log_temperature,
+    ]
+    logger.info("Trainable parameters: %s", f"{sum(p.numel() for p in trainable_params):,}")
+
+    dataset = Phase1RecipeDataset(
+        json_path=args.dataset,
+        preprocess=preprocess,
+        project_root=root,
+        context_length=args.context_length,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=(device == "cuda"),
+    )
+
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+
+    checkpoint_path: Path = args.checkpoint
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+
+    start_epoch = 0
+    if checkpoint_path.exists() and not args.overwrite:
+        try:
+            ckpt = torch.load(checkpoint_path, map_location=device)
+            image_adapter.load_state_dict(ckpt["image_adapter"])
+            text_adapter.load_state_dict(ckpt["text_adapter"])
+            if "log_temperature" in ckpt:
+                log_temperature.data = ckpt["log_temperature"].to(device)
+            start_epoch = int(ckpt.get("epoch", -1)) + 1
+            logger.info("Resuming from epoch %d (%s)", start_epoch, checkpoint_path)
+        except Exception as exc:
+            logger.warning("Could not resume from %s (%s); starting fresh.", checkpoint_path, exc)
+
+    best_loss = float("inf")
+    no_improve_count = 0
+    loss_history: list[float] = []
+
+    image_adapter.train()
+    text_adapter.train()
+
+    for epoch in range(start_epoch, args.epochs):
+        epoch_losses: list[float] = []
+        for images, texts in tqdm(loader, desc=f"Epoch {epoch + 1}/{args.epochs}"):
+            images = images.to(device)
+            texts = texts.to(device)
+
+            with torch.no_grad():
+                image_feats = model.encode_image(images).float()
+                text_feats = model.encode_text(texts).float()
+
+            image_embeds = image_adapter(image_feats)
+            text_embeds = text_adapter(text_feats)
+            loss = infonce_loss(image_embeds, text_embeds, log_temperature)
+
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+            optimizer.step()
+            epoch_losses.append(float(loss.item()))
+
+        scheduler.step()
+        avg_loss = float(np.mean(epoch_losses))
+        loss_history.append(avg_loss)
+        logger.info(
+            "Epoch %d/%d — avg loss: %.4f | temp: %.4f",
+            epoch + 1,
+            args.epochs,
+            avg_loss,
+            log_temperature.exp().item(),
+        )
+
+        if avg_loss < best_loss - args.min_delta:
+            best_loss = avg_loss
+            no_improve_count = 0
+            export_app_checkpoint(
+                image_adapter=image_adapter,
+                text_adapter=text_adapter,
+                output_path=checkpoint_path,
+                log_temperature=log_temperature,
+                epoch=epoch,
+            )
+            logger.info("Saved new best checkpoint to %s", checkpoint_path)
+        else:
+            no_improve_count += 1
+            if no_improve_count >= args.patience:
+                logger.info("Early stopping triggered at epoch %d.", epoch + 1)
+                break
+
+    save_loss_curve(
+        loss_history,
+        output_path=args.figures_dir / "training_loss_phase1.png",
+        title="Phase 1 Baseline Training Loss (5k, Bottleneck 256)",
+        ylabel="InfoNCE Loss",
+    )
+
+    if args.build_index and args.recipe_csv.exists():
+        ckpt = torch.load(checkpoint_path, map_location=device)
+        image_adapter.load_state_dict(ckpt["image_adapter"])
+        text_adapter.load_state_dict(ckpt["text_adapter"])
+        build_recipe_index(
+            model=model,
+            text_adapter=text_adapter,
+            recipe_csv_path=args.recipe_csv,
+            index_path=root / "data/indexes/recipe_index_phase1.npy",
+            index_ids_path=root / "data/indexes/recipe_index_ids_phase1.npy",
+            metadata_path=root / "data/indexes/recipe_metadata.json",
+            device=device,
+            context_length=args.context_length,
+            short_format=True,
+        )
+
+    return checkpoint_path
+
+
+def parse_args() -> argparse.Namespace:
+    root = get_project_root()
+    parser = argparse.ArgumentParser(description="Train Phase 1 Baseline (5k) recipe retrieval adapters.")
+    parser.add_argument("--dataset", type=Path, default=root / "data/datasets/paired_dataset_train.json")
+    parser.add_argument("--checkpoint", type=Path, default=root / "models/checkpoints/phase1/best_model.pt")
+    parser.add_argument("--recipe-csv", type=Path, default=root / "data/datasets/recipe_dataset_2m.csv")
+    parser.add_argument("--figures-dir", type=Path, default=root / "reports/figures")
+    parser.add_argument("--model-name", default="ViT-L-14")
+    parser.add_argument("--pretrained", default="longclip")
+    parser.add_argument("--context-length", type=int, default=248)
+    parser.add_argument("--bottleneck", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=2048)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--min-delta", type=float, default=0.05)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--build-index", action="store_true", help="Pre-compute the 2M recipe embedding index after training.")
+    parser.add_argument("--overwrite", action="store_true", help="Train from scratch even if a checkpoint exists.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    train_phase1(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cross-modal-recipe-retrieval"
+version = "0.1.0"
+description = "Cross-modal dish-to-recipe retrieval with LongCLIP, residual MLP adapters, DAR augmentation, and Multi-Level Circle Loss."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "datasets>=4.8.4",
+    "fastapi>=0.137.1",
+    "huggingface-hub>=0.28.0",
+    "kagglehub>=1.0.0",
+    "lightning>=2.6.3",
+    "matplotlib>=3.10.8",
+    "numpy>=2.4.4",
+    "open-clip-torch>=3.3.0",
+    "opencv-python>=4.13.0.92",
+    "pandas>=3.0.2",
+    "pillow>=12.2.0",
+    "python-multipart>=0.0.32",
+    "requests>=2.33.1",
+    "scikit-learn>=1.6.0",
+    "segment-anything>=1.0",
+    "sentencepiece>=0.2.1",
+    "torch>=2.11.0",
+    "torchvision>=0.26.0",
+    "tqdm>=4.67.3",
+    "transformers>=5.7.0",
+    "uvicorn>=0.49.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["recipe_retrieval*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
